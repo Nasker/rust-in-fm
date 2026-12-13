@@ -79,6 +79,9 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
     let mut riff_idx = 0usize;
     let mut mon_next = 2000u32;
     let mut worst_us = 0i64;
+    let mut sum_us = 0i64;
+    let mut n_us = 0i64;
+    let mut lates = 0u32;
 
     // 1 s settle, then the bell riff on preset 1 (Crystal Bell).
     for _ in 0..(SAMPLE_RATE / FRAMES as u32) {
@@ -147,6 +150,11 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
         if dt > worst_us {
             worst_us = dt;
         }
+        sum_us += dt;
+        n_us += 1;
+        if dt > BLOCK_US as i64 {
+            lates += 1;
+        }
         control::set_active_voices(engine.active_voice_count());
 
         let old_cap = governor.cap();
@@ -177,15 +185,20 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
         // Lightweight monitor line (~every 11 s): heap + render headroom.
         if blocks >= mon_next {
             info!(
-                "mon: heap={} render={}us/{}us voices={} cap={} peak={:.2}",
+                "mon: heap={} avg={}us worst={}us/{}us lates={} voices={} cap={} peak={:.2}",
                 unsafe { esp_idf_sys::esp_get_free_heap_size() },
+                if n_us > 0 { sum_us / n_us } else { 0 },
                 worst_us,
                 BLOCK_US,
+                lates,
                 engine.active_voice_count(),
                 governor.cap(),
                 peak
             );
             worst_us = 0;
+            sum_us = 0;
+            n_us = 0;
+            lates = 0;
             peak = 0.0;
             mon_next = blocks + 2000;
         }

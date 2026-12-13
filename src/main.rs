@@ -11,6 +11,7 @@ use rinsynth_esp32_hw::{ota, status, usb_device_midi, usb_midi, usb_role_store, 
 use rinsynth_fw::{audio::SAMPLE_RATE, usb_role::UsbRole};
 
 mod audio_task;
+mod ui;
 mod webapp;
 
 fn main() -> anyhow::Result<()> {
@@ -24,6 +25,42 @@ fn main() -> anyhow::Result<()> {
     status::init(p.pins.gpio48);
 
     // Pinout identical to the reference firmware — same hardware.
+    // devboard: OLED SCK=41 SDA=40 RES=42 DC=2 CS=1 | FX 8/18/17/16 | enc 15/47/9
+    // standard: OLED SCK=9 SDA=10 RES=11 DC=12 CS=13 | FX 41/42/2/1 | enc 38/39/40
+    #[cfg(feature = "devboard")]
+    ui::init(
+        p.spi2,
+        p.pins.gpio41,
+        p.pins.gpio40,
+        p.pins.gpio42,
+        p.pins.gpio2,
+        p.pins.gpio1,
+        p.pins.gpio8,
+        p.pins.gpio18,
+        p.pins.gpio17,
+        p.pins.gpio16,
+        p.pins.gpio15,
+        p.pins.gpio47,
+        p.pins.gpio9,
+        bank.clone(),
+    );
+    #[cfg(not(feature = "devboard"))]
+    ui::init(
+        p.spi2,
+        p.pins.gpio9,
+        p.pins.gpio10,
+        p.pins.gpio11,
+        p.pins.gpio12,
+        p.pins.gpio13,
+        p.pins.gpio41,
+        p.pins.gpio42,
+        p.pins.gpio2,
+        p.pins.gpio1,
+        p.pins.gpio38,
+        p.pins.gpio39,
+        p.pins.gpio40,
+        bank.clone(),
+    );
     // devboard: I2S BCK=21 DIN=0 MCLK=39 WS=45 | standard: BCK=6 DIN=5 MCLK=7 WS=4
     let std_cfg = StdConfig::new(
         Config::default(),

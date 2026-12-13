@@ -1,18 +1,15 @@
 //! FM command ring — the app-typed half of `control` (pattern copied from
 //! the reference firmware's `control/queue_glue.rs`).
 
+use rinsynth_fm::FmParam;
 use rinsynth_fw::control::queue::{Consumer, Queue};
 
-/// Block-boundary FM commands. Stub set — extend as the engine grows.
+/// Block-boundary FM commands.
 #[derive(Clone, Copy)]
 pub enum FmCommand {
     Nop,
-    /// Named engine parameter index + value.
-    Param(u8, f32),
-    /// User polyphony ceiling.
-    VoiceCap(u8),
-    /// Global tempo in BPM.
-    Bpm(f32),
+    /// Engine parameter update (op-scoped params carry the op index).
+    Param(FmParam, f32),
 }
 
 const CMD_RING_CAP: usize = 256; // power of two

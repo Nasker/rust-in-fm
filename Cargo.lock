@@ -1144,6 +1144,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rinsynth-fm"
+version = "0.1.0"
+dependencies = [
+ "rinsynth-model",
+]
+
+[[package]]
 name = "rinsynth-fm-esp32"
 version = "0.1.0"
 dependencies = [
@@ -1155,6 +1162,7 @@ dependencies = [
  "esp-idf-sys",
  "log",
  "rinsynth-esp32-hw",
+ "rinsynth-fm",
  "rinsynth-fw",
  "rinsynth-model",
 ]

@@ -1,8 +1,9 @@
 //! ESP-IDF audio task adapter for the FM firmware — Core 1 render loop.
 //!
-//! Skeleton: drains the shared event/command rings, renders silence through
-//! the framework BlockRenderer, and honors the OTA silence contract. The FM
-//! engine replaces `next_sample_stereo` when it lands.
+//! Drains the shared event ring + app command ring, renders FM audio through
+//! the framework BlockRenderer, keeps the governor's voice-shedding contract
+//! and the OTA silence path. A short bell arpeggio plays at boot so a fresh
+//! flash announces itself; any live input cancels it.
 
 use esp_idf_hal::{
     delay::FreeRtos,
@@ -10,18 +11,25 @@ use esp_idf_hal::{
 };
 use log::info;
 use rinsynth_esp32_hw::status;
-use rinsynth_fw::audio::render::BlockRenderer;
+use rinsynth_fm::{FmEngine, FmPreset};
+use rinsynth_fw::audio::{
+    governor::{Decision, Governor},
+    render::BlockRenderer,
+    BLOCK_US, FRAMES, MAX_VOICES, SAMPLE_RATE,
+};
 use rinsynth_fw::control;
 use rinsynth_fm_esp32::control as fm;
-use rinsynth_model::types::StereoSample;
+use rinsynth_fm_esp32::control::FmCommand;
+use rinsynth_model::event::SynthEvent;
 
 struct AudioTaskArgs {
     tx: I2sDriver<'static, I2sTx>,
+    bank: Vec<FmPreset>,
 }
 
 /// Transfer driver ownership to a pinned FreeRTOS task before Wi-Fi startup.
-pub fn start(tx: I2sDriver<'static, I2sTx>) {
-    let ctx = Box::new(AudioTaskArgs { tx });
+pub fn start(tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
+    let ctx = Box::new(AudioTaskArgs { tx, bank });
     unsafe {
         esp_idf_hal::task::create(
             audio_task_trampoline,
@@ -37,39 +45,150 @@ pub fn start(tx: I2sDriver<'static, I2sTx>) {
 
 extern "C" fn audio_task_trampoline(arg: *mut core::ffi::c_void) {
     let args = unsafe { Box::from_raw(arg as *mut AudioTaskArgs) };
-    if std::panic::catch_unwind(move || run(args.tx)).is_err() {
+    if std::panic::catch_unwind(move || run(args.tx, args.bank)).is_err() {
         log::error!("fm audio task panicked — restarting system");
         unsafe { esp_idf_sys::esp_restart() }
     }
     unsafe { esp_idf_sys::vTaskDelete(core::ptr::null_mut()) }
 }
 
-fn run(mut tx: I2sDriver<'static, I2sTx>) {
-    info!("fm: I2S TX running @ 44100 Hz stereo 16-bit");
+/// Boot announcement: a rising FM-bell arpeggio, then it lets go.
+/// (block, note, on) — 256-frame blocks ≈ 5.8 ms each.
+const RIFF: &[(u32, u8, bool)] = &[
+    (0, 72, true),
+    (2, 72, false),
+    (52, 76, true),
+    (54, 76, false),
+    (104, 79, true),
+    (106, 79, false),
+    (156, 84, true),
+    (158, 84, false),
+];
+
+fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
     let mut events = control::event_receiver().expect("event receiver");
     let mut commands = fm::command_receiver().expect("command receiver");
+    tx.tx_enable().expect("tx_enable");
+    info!("fm: I2S TX running @ {} Hz stereo 16-bit", SAMPLE_RATE);
+
+    let mut engine = FmEngine::new(MAX_VOICES, SAMPLE_RATE);
     let mut renderer = BlockRenderer::default();
+    let mut governor = Governor::default();
     let mut peak = 0.0f32;
+    let mut blocks = 0u32;
+    let mut riff_idx = 0usize;
+    let mut mon_next = 2000u32;
+    let mut worst_us = 0i64;
+
+    // 1 s settle, then the bell riff on preset 1 (Crystal Bell).
+    for _ in 0..(SAMPLE_RATE / FRAMES as u32) {
+        tx.write(renderer.bytes(), 1000).ok();
+    }
+    let riff_preset = bank.get(1).unwrap_or(&bank[0]);
+    info!("fm: applying boot preset '{}'", riff_preset.name);
+    engine.apply_preset(riff_preset);
+    engine.set_voice_cap(governor.cap());
+    info!("fm: boot riff start");
 
     loop {
-        // Command/event drain stays even while rendering silence so the
-        // OTA mute path and queue pressure semantics match every firmware.
-        while let Some(_cmd) = commands.pop() {}
-        while let Some(_ev) = events.pop() {}
+        while let Some(ev) = events.pop() {
+            if matches!(ev.kind, rinsynth_model::event::SynthEventKind::NoteOn) {
+                status::notify(status::Event::MidiActivity);
+            }
+            engine.receive_event(ev);
+        }
+        while let Some(cmd) = commands.pop() {
+            match cmd {
+                FmCommand::Nop => {}
+                FmCommand::Param(p, v) => engine.set_param(p, v),
+            }
+        }
+        if let Some(prog) = control::take_program_change() {
+            if let Some(p) = bank.get(prog as usize) {
+                engine.apply_preset(p);
+                control::set_current_preset_index(prog as usize);
+                info!("fm: preset [{}] '{}' ({})", prog, p.name, p.category);
+            }
+        }
+        if let Some(clock_bpm) = control::take_clock_bpm() {
+            engine.set_bpm(clock_bpm);
+            control::set_current_bpm(engine.bpm());
+        }
 
-        // OTA modal silence: flash erase stalls XIP on both cores, so the
-        // render loop emits zeros for the whole upload.
-        if rinsynth_esp32_hw::ota::is_active() {
+        // Boot riff — live input cancels it outright.
+        if riff_idx < RIFF.len() {
+            if control::midi_seen() {
+                riff_idx = RIFF.len();
+            } else if blocks >= RIFF[riff_idx].0 {
+                let (_, note, on) = RIFF[riff_idx];
+                engine.receive_event(if on {
+                    SynthEvent::note_on_midi(note, 110)
+                } else {
+                    SynthEvent::note_off(note)
+                });
+                riff_idx += 1;
+                if riff_idx == RIFF.len() {
+                    info!("fm: boot riff done");
+                    control::set_riff_done(true);
+                }
+            }
+        }
+
+        // OTA modal silence: flash erase stalls XIP on both cores.
+        let dt = if rinsynth_esp32_hw::ota::is_active() {
             renderer.pcm.fill(0);
+            0
         } else {
-            // Stub engine: silence. FM engine plugs in as
-            // `&mut || engine.next_sample_stereo()` here.
-            renderer.generate(&mut || StereoSample::ZERO, false, &mut peak);
+            let t0 = unsafe { esp_idf_sys::esp_timer_get_time() };
+            renderer.generate(&mut || engine.next_sample_stereo(), false, &mut peak);
+            let t1 = unsafe { esp_idf_sys::esp_timer_get_time() };
+            t1 - t0
+        };
+        if dt > worst_us {
+            worst_us = dt;
+        }
+        control::set_active_voices(engine.active_voice_count());
+
+        let old_cap = governor.cap();
+        let decision = governor.observe(blocks, dt, control::user_voice_cap());
+        if governor.cap() != old_cap {
+            engine.set_voice_cap(governor.cap());
+        }
+        match decision {
+            Decision::Shed => {
+                if engine.active_voice_count() > governor.cap() {
+                    if let Some(note) = engine.shed_voice() {
+                        info!("cpu-guard: sustained lates -> cap {} (shed {})", governor.cap(), note);
+                    }
+                }
+                status::notify(status::Event::Overload);
+            }
+            Decision::Restored { worst_us } => {
+                info!("cpu-guard: margin ok (worst {}us) -> cap {}", worst_us, governor.cap());
+            }
+            Decision::Unchanged => {}
         }
 
         if tx.write(renderer.bytes(), 1000).is_err() {
             status::notify(status::Event::Overload);
         }
-        FreeRtos::delay_ms(1);
+        blocks = blocks.wrapping_add(1);
+
+        // Lightweight monitor line (~every 11 s): heap + render headroom.
+        if blocks >= mon_next {
+            info!(
+                "mon: heap={} render={}us/{}us voices={} cap={} peak={:.2}",
+                unsafe { esp_idf_sys::esp_get_free_heap_size() },
+                worst_us,
+                BLOCK_US,
+                engine.active_voice_count(),
+                governor.cap(),
+                peak
+            );
+            worst_us = 0;
+            peak = 0.0;
+            mon_next = blocks + 2000;
+        }
+        FreeRtos::delay_ms(0);
     }
 }

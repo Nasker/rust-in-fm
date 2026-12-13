@@ -10,8 +10,8 @@ anyhow = "1"
 rinsynth-model = { path = "../audio-tools/crates/rinsynth-model", default-features = false }
 # Firmware framework — host-testable control/navigation/render policies.
 rinsynth-fw = { path = "../audio-tools/crates/rinsynth-fw" }
-# FM engine crate (to be created in audio-tools); stub engine inline until then.
-# rinsynth-fm = { path = "../audio-tools/crates/rinsynth-fm" }
+# FM engine — the instrument's brain.
+rinsynth-fm = { path = "../audio-tools/crates/rinsynth-fm" }
 
 [target.'cfg(target_os = "espidf")'.dependencies]
 esp-idf-sys = { version = "0.38", features = ["binstart", "native"] }

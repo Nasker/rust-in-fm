@@ -1,5 +1,5 @@
 //! ESP32-S3 FM firmware composition root — same hardware, same plumbing,
-//! different brain. Skeleton: silence render + full shared stack.
+//! different brain. 4-operator FM engine over the shared framework.
 
 use esp_idf_hal::i2s::config::{
     Config, DataBitWidth, SlotMode, StdClkConfig, StdConfig, StdGpioConfig, StdSlotConfig,
@@ -9,7 +9,6 @@ use esp_idf_hal::peripherals::Peripherals;
 use log::info;
 use rinsynth_esp32_hw::{ota, status, usb_device_midi, usb_midi, usb_role_store, web};
 use rinsynth_fw::{audio::SAMPLE_RATE, usb_role::UsbRole};
-use rinsynth_model::presets::Preset;
 
 mod audio_task;
 mod webapp;
@@ -17,16 +16,15 @@ mod webapp;
 fn main() -> anyhow::Result<()> {
     esp_idf_sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    info!("rinsynth-fm-esp32 {} — fm engine render", env!("CARGO_PKG_VERSION"));
+    info!("rinsynth-fm-esp32 {} — 4-op FM render", env!("CARGO_PKG_VERSION"));
 
-    let bank: Vec<Preset> = Vec::new(); // FM preset schema lands with the engine
+    let bank = rinsynth_fm::factory_bank();
     let p = Peripherals::take()?;
 
     status::init(p.pins.gpio48);
 
     // Pinout identical to the reference firmware — same hardware.
-    // devboard: OLED 41/40/42/2/1 | FX btns 8/18/17/16 | enc 15/47/9 |
-    // I2S BCK=21 DIN=0 MCLK=39 WS=45 | pots 4/5/6/7 | MIDI RX=14.
+    // devboard: I2S BCK=21 DIN=0 MCLK=39 WS=45 | standard: BCK=6 DIN=5 MCLK=7 WS=4
     let std_cfg = StdConfig::new(
         Config::default(),
         StdClkConfig::from_sample_rate_hz(SAMPLE_RATE),
@@ -54,7 +52,7 @@ fn main() -> anyhow::Result<()> {
     )?;
 
     webapp::init(&bank);
-    audio_task::start(tx);
+    audio_task::start(tx, bank);
 
     if let Err(e) = web::start(modem) {
         log::error!("web: failed to start SoftAP/HTTP server: {:?}", e);

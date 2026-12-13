@@ -234,6 +234,12 @@ impl UiState {
 
 fn render(st: &UiState, bank: &[FmPreset]) -> Canvas {
     let mut c = Canvas::new();
+    // OTA is a device-wide modal: audio is muted and the display shows only
+    // upload progress until the reboot (single flush — never alternates).
+    if rinsynth_esp32_hw::ota::is_active() {
+        render_ota(&mut c);
+        return c;
+    }
     let preset = &bank[st.preset_idx];
     match &st.screen {
         Screen::Home => {
@@ -310,6 +316,24 @@ fn render(st: &UiState, bank: &[FmPreset]) -> Canvas {
     c
 }
 
+/// Full-screen OTA progress — same layout as the reference firmware.
+fn render_ota(c: &mut Canvas) {
+    let (rx, total) = rinsynth_esp32_hw::ota::progress();
+    c.draw_str_centered(8, "FIRMWARE UPDATE", 1, true);
+    c.draw_str_centered(20, "AUDIO MUTED", 1, true);
+    let pct = if total > 0 { ((rx.min(total)) * 100 / total) as i32 } else { 0 };
+    c.rect(8, 34, (WIDTH - 16) as i32, 12, true);
+    if pct > 0 {
+        c.fill_rect(9, 35, (WIDTH - 18) as i32 * pct / 100, 10, true);
+    }
+    let msg = if total > 0 {
+        format!("RECV {}/{} KB", rx / 1024, total / 1024)
+    } else {
+        "RECEIVING...".to_string()
+    };
+    c.draw_str_centered(52, &msg, 1, true);
+}
+
 // ---------------------------------------------------------------------------
 // Task
 // ---------------------------------------------------------------------------
@@ -333,15 +357,10 @@ fn ui_task_loop(drv: &mut Sh1106Spi<'static>, inputs: &mut Option<PhysicalInputs
         } else {
             splash += 1;
         }
-        if splash >= SPLASH_FRAMES {
+        // render() handles the OTA modal itself — one canvas, one flush.
+        if splash >= SPLASH_FRAMES || rinsynth_esp32_hw::ota::is_active() {
             let c = render(&st, &bank);
             drv.flush(&c);
-        }
-        // OTA uploads claim the display elsewhere — back off while active.
-        if rinsynth_esp32_hw::ota::is_active() {
-            canvas.clear();
-            canvas.draw_str_centered(24, "UPDATING", 1, true);
-            drv.flush(&canvas);
         }
         esp_idf_hal::delay::FreeRtos::delay_ms(FPS_DELAY_MS);
     }

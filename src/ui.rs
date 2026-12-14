@@ -12,7 +12,7 @@ use log::{info, warn};
 use rinsynth_esp32_hw::display::{Canvas, Display, Sh1106Spi, WIDTH};
 use rinsynth_esp32_hw::input::{InputFrame, InputSource, PhysicalInputs};
 use rinsynth_fm::engine::{ALGORITHM_NAMES, RATIOS};
-use rinsynth_fm::{FmParam, FmPreset};
+use rinsynth_fm::{Dx7Voice, FmParam};
 use rinsynth_fw::control::{self, presets::PresetCategory};
 use rinsynth_fw::ui_navigation::{PresetClick, PresetLevel, PresetNavigation};
 
@@ -50,12 +50,16 @@ const ROWS: &[(&str, Row)] = &[
     ("L3", Row::Level(2)),
     ("R4", Row::Ratio(3)),
     ("L4", Row::Level(3)),
+    ("R5", Row::Ratio(4)),
+    ("L5", Row::Level(4)),
+    ("R6", Row::Ratio(5)),
+    ("L6", Row::Level(5)),
 ];
 
 impl Row {
     fn minmax(self) -> (f32, f32, f32) {
         match self {
-            Row::Algorithm => (0.0, 7.0, 1.0),
+            Row::Algorithm => (0.0, 31.0, 1.0),
             Row::Voices => (1.0, 12.0, 1.0),
             Row::ChorusOn | Row::DelayOn => (0.0, 1.0, 1.0),
             Row::Ratio(_) => (0.0, 15.0, 1.0),
@@ -76,7 +80,6 @@ impl Row {
     }
     fn fmt(self, v: f32) -> String {
         match self {
-            Row::Algorithm => ALGORITHM_NAMES[(v as usize).min(7)].to_string(),
             Row::Ratio(_) => format!("{}", RATIOS[(v as usize).min(15)]),
             Row::Voices => format!("{}", v as u8),
             Row::ChorusOn | Row::DelayOn => {
@@ -87,23 +90,53 @@ impl Row {
     }
 }
 
-fn preset_rows(p: &FmPreset) -> [f32; ROWS.len()] {
-    [
-        p.algorithm as f32,
-        p.feedback,
-        p.master_volume,
-        8.0,   // voices — UI default, not a preset field
-        0.0,   // chorus — global FX, not a preset field (boots OFF)
-        0.0,   // delay — same
-        p.ops[0].ratio as f32,
-        p.ops[0].level,
-        p.ops[1].ratio as f32,
-        p.ops[1].level,
-        p.ops[2].ratio as f32,
-        p.ops[2].level,
-        p.ops[3].ratio as f32,
-        p.ops[3].level,
-    ]
+/// DX7 coarse+fine → nearest index into the UI's RATIOS table.
+fn ratio_index(o: &rinsynth_fm::Dx7Op) -> u8 {
+    let ratio = if o.coarse == 0 {
+        0.5
+    } else {
+        o.coarse as f32 * (1.0 + 0.01 * o.fine as f32)
+    };
+    let mut best = 0u8;
+    let mut best_err = f32::MAX;
+    for (i, r) in RATIOS.iter().enumerate() {
+        let d = (r - ratio).abs();
+        if d < best_err {
+            best_err = d;
+            best = i as u8;
+        }
+    }
+    best
+}
+
+/// OLED rows ← a DX7 voice. Display "OP n" reads DX7 internal op 6-n, so
+/// the four legacy ops (internal 0..3) show up on rows OP6..OP3.
+/// Returns the rows plus the legacy routing index for converted presets.
+fn preset_rows(p: &Dx7Voice) -> ([f32; ROWS.len()], Option<u8>) {
+    let mut rows = [0.0f32; ROWS.len()];
+    rows[0] = p.legacy_alg.unwrap_or(p.algorithm) as f32;
+    rows[1] = p.feedback as f32 / 7.0;
+    rows[2] = p.master_volume;
+    rows[3] = 8.0; // voices — UI default, not a preset field
+    rows[4] = 0.0; // chorus — global FX, not a preset field (boots OFF)
+    rows[5] = 0.0; // delay — same
+    for n in 1..=6usize {
+        let o = &p.ops[6 - n];
+        rows[6 + (n - 1) * 2] = ratio_index(o) as f32;
+        rows[7 + (n - 1) * 2] = o.out_level as f32 / 99.0;
+    }
+    (rows, p.legacy_alg)
+}
+
+/// 10-byte DX7 name → trimmed display string.
+fn dx7_name(v: &Dx7Voice) -> String {
+    let end = v.name.iter().position(|&b| b == 0).unwrap_or(10);
+    v.name[..end]
+        .iter()
+        .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' })
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -121,6 +154,9 @@ struct UiState {
     frame: u32,
     preset_idx: usize,
     rows: [f32; ROWS.len()],
+    /// `Some(0..7)` while the loaded voice keeps a legacy 4-op routing —
+    /// the ALG row then shows the legacy name instead of "DX7 nn".
+    legacy_alg: Option<u8>,
     focus: usize,
     editing: bool,
     op_mute: [Option<f32>; 4], // saved level while killed
@@ -129,7 +165,7 @@ struct UiState {
 }
 
 impl UiState {
-    fn new(bank: &[FmPreset]) -> Self {
+    fn new(bank: &[Dx7Voice]) -> Self {
         let mut categories: Vec<PresetCategory> = Vec::new();
         for (i, p) in bank.iter().enumerate() {
             match categories.iter_mut().find(|c| c.name == p.category) {
@@ -140,11 +176,13 @@ impl UiState {
                 }),
             }
         }
+        let (rows, legacy_alg) = preset_rows(&bank[1.min(bank.len() - 1)]);
         Self {
             screen: Screen::Home,
             frame: 0,
             preset_idx: 1,
-            rows: preset_rows(&bank[1.min(bank.len() - 1)]),
+            rows,
+            legacy_alg,
             focus: 0,
             editing: false,
             op_mute: [None; 4],
@@ -153,18 +191,29 @@ impl UiState {
         }
     }
 
-    fn load_preset(&mut self, bank: &[FmPreset], idx: usize) {
+    /// ALG row label: legacy routing name for converted presets,
+    /// "DX7 nn" (1-based) for real DX7 voices.
+    fn alg_label(&self) -> String {
+        match self.legacy_alg {
+            Some(a) => ALGORITHM_NAMES[(a as usize).min(7)].to_string(),
+            None => format!("DX7 {:02}", (self.rows[0] as u8).min(31) + 1),
+        }
+    }
+
+    fn load_preset(&mut self, bank: &[Dx7Voice], idx: usize) {
         self.preset_idx = idx.min(self.bank_len - 1);
         // FX are global (not preset fields) — keep the displayed toggle state.
         let fx = [self.rows[4], self.rows[5]];
-        self.rows = preset_rows(&bank[self.preset_idx]);
+        let (rows, legacy_alg) = preset_rows(&bank[self.preset_idx]);
+        self.rows = rows;
+        self.legacy_alg = legacy_alg;
         self.rows[4] = fx[0];
         self.rows[5] = fx[1];
         self.op_mute = [None; 4];
         control::set_program_change(self.preset_idx as u8);
     }
 
-    fn tick(&mut self, f: &InputFrame, bank: &[FmPreset]) {
+    fn tick(&mut self, f: &InputFrame, bank: &[Dx7Voice]) {
         self.frame = self.frame.wrapping_add(1);
 
         // FX buttons = per-op kill switches (mirrors the synth's FX kills).
@@ -215,6 +264,12 @@ impl UiState {
                             if v != self.rows[self.focus] {
                                 self.rows[self.focus] = v;
                                 push_cmd(FmCommand::Param(ROWS[self.focus].1.param(), v));
+                                if matches!(ROWS[self.focus].1, Row::Algorithm) {
+                                    // A DX7 algorithm choice retires the
+                                    // legacy routing override (engine
+                                    // clears custom_flags) — drop the name.
+                                    self.legacy_alg = None;
+                                }
                             }
                         } else {
                             let n = ROWS.len() as i32;
@@ -248,7 +303,7 @@ impl UiState {
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn render(st: &UiState, bank: &[FmPreset]) -> Canvas {
+fn render(st: &UiState, bank: &[Dx7Voice]) -> Canvas {
     let mut c = Canvas::new();
     // OTA is a device-wide modal: audio is muted and the display shows only
     // upload progress until the reboot (single flush — never alternates).
@@ -261,8 +316,8 @@ fn render(st: &UiState, bank: &[FmPreset]) -> Canvas {
         Screen::Home => {
             c.draw_str_centered(2, "RUST IN SYNTH · FM", 1, true);
             c.hline(0, 12, WIDTH as i32, true);
-            c.draw_str_centered(18, preset.name, 2, true);
-            let sub = format!("{} · {}", preset.category, ALGORITHM_NAMES[st.rows[0] as usize]);
+            c.draw_str_centered(18, &dx7_name(preset), 2, true);
+            let sub = format!("{} · {}", preset.category, st.alg_label());
             c.draw_str_centered(38, &sub, 1, true);
             c.draw_str(2, 50, "AP rinsynth-fm", 1, true);
             let st_line = format!("v{} {}", control::active_voices(), if control::riff_done() { "RDY" } else { "..." });
@@ -286,7 +341,11 @@ fn render(st: &UiState, bank: &[FmPreset]) -> Canvas {
                     c.fill_rect(0, y, 2, 11, true); // marker always on
                 }
                 c.draw_str(6, y + 2, label, 1, !focused || st.editing);
-                let val = r.fmt(st.rows[i]);
+                let val = if matches!(r, Row::Algorithm) {
+                    st.alg_label()
+                } else {
+                    r.fmt(st.rows[i])
+                };
                 let w = Canvas::str_width(&val, 1);
                 c.draw_str(WIDTH as i32 - 4 - w, y + 2, &val, 1, !focused || st.editing);
             }
@@ -323,7 +382,7 @@ fn render(st: &UiState, bank: &[FmPreset]) -> Canvas {
                         if focused {
                             c.fill_rect(0, y, WIDTH as i32, 11, true);
                         }
-                        c.draw_str(4, y + 2, bank[items[i]].name, 1, !focused);
+                        c.draw_str(4, y + 2, &dx7_name(&bank[items[i]]), 1, !focused);
                     }
                 }
             }
@@ -354,11 +413,11 @@ fn render_ota(c: &mut Canvas) {
 // Task
 // ---------------------------------------------------------------------------
 
-fn ui_task_loop(drv: &mut Sh1106Spi<'static>, inputs: &mut Option<PhysicalInputs<'static>>, bank: Vec<FmPreset>) {
+fn ui_task_loop(drv: &mut Sh1106Spi<'static>, inputs: &mut Option<PhysicalInputs<'static>>, bank: Vec<Dx7Voice>) {
     let mut canvas = Canvas::new();
     // Splash first — panel announces the firmware even before nav is usable.
     canvas.draw_str_centered(18, "RUST IN SYNTH", 2, true);
-    canvas.draw_str_centered(42, "4-OP FM", 1, true);
+    canvas.draw_str_centered(42, "DX7 6-OP FM", 1, true);
     drv.flush(&canvas);
     let mut splash = 0u32;
     let mut st = UiState::new(&bank);
@@ -399,7 +458,7 @@ pub fn init<SPI, SCLK, MOSI, RES, DC, CS>(
     enc_clk: impl InputPin + Send + 'static,
     enc_dt: impl InputPin + Send + 'static,
     enc_sw: impl InputPin + Send + 'static,
-    bank: Vec<FmPreset>,
+    bank: Vec<Dx7Voice>,
 ) where
     SPI: SpiAnyPins + Send + 'static,
     SCLK: OutputPin + Send + 'static,

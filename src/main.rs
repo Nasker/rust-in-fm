@@ -17,9 +17,9 @@ mod webapp;
 fn main() -> anyhow::Result<()> {
     esp_idf_sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    info!("rinsynth-fm-esp32 {} — 4-op FM render", env!("CARGO_PKG_VERSION"));
+    info!("rinsynth-fm-esp32 {} — DX7 6-op FM render", env!("CARGO_PKG_VERSION"));
 
-    let bank = rinsynth_fm::factory_bank();
+    let bank = rinsynth_fm::factory_bank_dx7();
     let p = Peripherals::take()?;
 
     status::init(p.pins.gpio48);
@@ -103,10 +103,16 @@ fn main() -> anyhow::Result<()> {
         UsbRole::Device => usb_device_midi::start(),
     }
 
-    // OTA health gate: task running + web up = good image.
-    ota::mark_boot_valid();
-
+    // OTA health gate: mark the image valid only after the render path
+    // has run a few seconds. A crash in early audio then keeps the image
+    // pending-verify and the bootloader auto-reverts to the last good
+    // slot — the only recovery path without a UART attached.
+    let mut marked = false;
     loop {
-        esp_idf_hal::delay::FreeRtos::delay_ms(60_000);
+        esp_idf_hal::delay::FreeRtos::delay_ms(if marked { 60_000 } else { 8_000 });
+        if !marked {
+            ota::mark_boot_valid();
+            marked = true;
+        }
     }
 }

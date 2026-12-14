@@ -11,7 +11,7 @@ use esp_idf_hal::{
 };
 use log::info;
 use rinsynth_esp32_hw::status;
-use rinsynth_fm::{FmEngine, FmPreset};
+use rinsynth_fm::{dx7_param_from_fm, Dx7Engine, Dx7Param, Dx7Voice};
 use rinsynth_fw::audio::{
     governor::{Decision, Governor},
     render::BlockRenderer,
@@ -24,17 +24,21 @@ use rinsynth_model::event::SynthEvent;
 
 struct AudioTaskArgs {
     tx: I2sDriver<'static, I2sTx>,
-    bank: Vec<FmPreset>,
+    bank: Vec<Dx7Voice>,
 }
 
 /// Transfer driver ownership to a pinned FreeRTOS task before Wi-Fi startup.
-pub fn start(tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
+pub fn start(tx: I2sDriver<'static, I2sTx>, bank: Vec<Dx7Voice>) {
     let ctx = Box::new(AudioTaskArgs { tx, bank });
     unsafe {
         esp_idf_hal::task::create(
             audio_task_trampoline,
             c"rinsynth-fm-audio",
-            24 * 1024,
+            // Dx7Engine is ~9 KB inline (12 voices × 6 ops) — headroom
+            // matters: a stack overflow after mark_boot_valid() leaves
+            // the OTA image permanently "valid" → unrecoverable boot
+            // loop over the air.
+            40 * 1024,
             Box::into_raw(ctx).cast(),
             10,
             Some(esp_idf_hal::cpu::Core::Core1),
@@ -65,13 +69,24 @@ const RIFF: &[(u32, u8, bool)] = &[
     (158, 84, false),
 ];
 
-fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
+/// 10-byte DX7 name → trimmed display string (non-ASCII → '?').
+fn dx7_name(v: &Dx7Voice) -> String {
+    let end = v.name.iter().position(|&b| b == 0).unwrap_or(10);
+    v.name[..end]
+        .iter()
+        .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' })
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
     let mut events = control::event_receiver().expect("event receiver");
     let mut commands = fm::command_receiver().expect("command receiver");
     tx.tx_enable().expect("tx_enable");
     info!("fm: I2S TX running @ {} Hz stereo 16-bit", SAMPLE_RATE);
 
-    let mut engine = FmEngine::new(12, SAMPLE_RATE);
+    let mut engine = Dx7Engine::new(12, SAMPLE_RATE);
     let mut renderer = BlockRenderer::default();
     let mut governor = Governor::new(12);
     // Boot user ceiling: 12-voice pool, default cap 8 (web/OLED may raise it).
@@ -90,8 +105,8 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
         tx.write(renderer.bytes(), 1000).ok();
     }
     let riff_preset = bank.get(1).unwrap_or(&bank[0]);
-    info!("fm: applying boot preset '{}'", riff_preset.name);
-    engine.apply_preset(riff_preset);
+    info!("fm: applying boot preset '{}'", dx7_name(riff_preset));
+    engine.apply_voice(riff_preset);
     engine.set_voice_cap(governor.cap());
     info!("fm: boot riff start");
 
@@ -114,18 +129,29 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
                     // the engine run at 8 voices while the governor sat at 6.
                     if matches!(p, rinsynth_fm::FmParam::VoiceCap) {
                         control::set_user_voice_cap(v as u8);
-                    } else {
-                        engine.set_param(p, v);
+                    } else if let Some(dp) = dx7_param_from_fm(p, v) {
+                        // Wire Feedback is 0..1; Dx7Param::Feedback takes
+                        // DX7 units 0..7 — scaled here (the ONE place, see
+                        // dx7_param_from_fm's doc).
+                        let v = if matches!(dp, Dx7Param::Feedback) { v * 7.0 } else { v };
+                        engine.set_param(dp, v);
                     }
                 }
             }
         }
         if let Some(prog) = control::take_program_change() {
             if let Some(p) = bank.get(prog as usize) {
-                engine.apply_preset(p);
+                engine.apply_voice(p);
                 control::set_current_preset_index(prog as usize);
-                info!("fm: preset [{}] '{}' ({})", prog, p.name, p.category);
+                info!("fm: preset [{}] '{}' ({})", prog, dx7_name(p), p.category);
             }
+        }
+        // .syx bulk-dump upload: append voices, rebuild the web catalog.
+        if let Some(new_voices) = fm::take_uploaded_bank() {
+            let n = new_voices.len();
+            bank.extend(new_voices);
+            crate::webapp::refresh_presets(&bank);
+            info!("fm: syx upload appended {} voices (bank now {})", n, bank.len());
         }
         if let Some(clock_bpm) = control::take_clock_bpm() {
             engine.set_bpm(clock_bpm);

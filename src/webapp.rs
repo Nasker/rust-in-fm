@@ -16,6 +16,8 @@ static WEBAPP: WebApp = WebApp {
     index_html: INDEX_HTML,
     handle_cmd: cmd,
     syx_handler: Some(syx_upload),
+    sample_handler: None,
+    grid_handler: None,
 };
 
 /// Boot-time registration: page + command table + preset catalog JSON

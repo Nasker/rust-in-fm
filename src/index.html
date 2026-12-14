@@ -458,7 +458,7 @@ document.querySelectorAll('.tabbar .tabs button').forEach(b => {
 });
 
 const statusEl = document.getElementById('status');
-let ws = null, lastPong = Date.now();
+let ws = null, lastPong = Date.now(), lastCmdAt = 0;
 const pendingParams = new Map();
 
 function connectWs() {
@@ -501,6 +501,7 @@ function sendBatch(items) {
 }
 
 function sendRaw(q) {
+  lastCmdAt = Date.now();
   if (ws && ws.readyState === WebSocket.OPEN) {
     try { ws.send(q); return; } catch (_) {}
   }
@@ -508,6 +509,7 @@ function sendRaw(q) {
 }
 
 function cmd(key, q) {
+  lastCmdAt = Date.now();
   if (key === 'on' || key === 'off') {
     sendRaw(q);
   } else {
@@ -654,7 +656,7 @@ function setVal(id, v) {
   const el = document.getElementById('p-' + id);
   const lb = document.getElementById('v-' + id);
   if (!el || !lb || v === undefined) return;
-  el.value = v;
+  if (+el.value !== +v) el.value = v;
   lb.textContent = id[0] === 'r' ? RATIOS[Math.round(v)] : (+v).toFixed(2);
 }
 
@@ -683,16 +685,37 @@ let allPresets = [];
 const psel = document.getElementById('psel');
 const shelvesEl = document.getElementById('shelves');
 
-function loadPreset(idx) {
+function selectPresetUi(idx) {
   curPreset = idx;
   lcdShow();
   psel.value = idx;
   document.querySelectorAll('.shelf-list button').forEach(b =>
     b.classList.toggle('active', +b.dataset.i === idx));
+}
+
+function loadPreset(idx) {
+  selectPresetUi(idx);
+  lastCmdAt = Date.now();
   fetch('/preset?i=' + idx).then(r => r.json()).then(applyPresetObj).catch(() => {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send('preset:' + idx);
   });
 }
+
+// Mirror OLED/MIDI/other-client state back into this page. `/stats` carries
+// the authoritative preset index; `/patch` is a side-effect-free detail read.
+function pollState() {
+  fetch('/stats').then(r => r.json()).then(s => {
+    const pr = +s.pr;
+    const presetChanged = pr >= 0 && pr !== curPreset;
+    if (presetChanged) selectPresetUi(pr);
+    fetch('/patch').then(r => r.json()).then(p => {
+      // Never fight an in-flight slider drag/preset pick; otherwise reflect
+      // OLED-originated edits into the sliders and LCD.
+      if (Date.now() - lastCmdAt > 1500) applyPresetObj(p);
+    }).catch(() => {});
+  }).catch(() => {});
+}
+setInterval(pollState, 2000);
 
 fetch('/presets').then(r => r.json()).then(list => {
   allPresets = list;

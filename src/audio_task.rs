@@ -11,7 +11,7 @@ use esp_idf_hal::{
 };
 use log::info;
 use rinsynth_esp32_hw::status;
-use rinsynth_fm::{dx7_param_from_fm, Dx7Engine, Dx7Param, Dx7Voice};
+use rinsynth_fm::{dx7_param_from_fm, dx7_ratio_index, Dx7Engine, Dx7Param, Dx7Voice};
 use rinsynth_fw::audio::{
     governor::{Decision, Governor},
     render::BlockRenderer,
@@ -80,6 +80,45 @@ fn dx7_name(v: &Dx7Voice) -> String {
         .to_string()
 }
 
+/// Engine patch + live FX/cap → exactly the 18 rows the OLED displays.
+/// Display "OP n" reads DX7 internal op 6-n, matching `ui.rs`.
+fn patch_rows(engine: &Dx7Engine, cap: usize) -> [f32; 18] {
+    let p = &engine.patch;
+    let mut rows = [0.0f32; 18];
+    rows[0] = p
+        .legacy_alg
+        .filter(|_| p.custom_flags.is_some())
+        .unwrap_or(p.algorithm) as f32;
+    rows[1] = p.feedback as f32 / 7.0;
+    rows[2] = p.master_volume;
+    rows[3] = cap as f32;
+    rows[4] = engine.chorus_on() as u8 as f32;
+    rows[5] = engine.delay_on() as u8 as f32;
+    for n in 1..=6usize {
+        let o = &p.ops[6 - n];
+        rows[6 + (n - 1) * 2] = dx7_ratio_index(o) as f32;
+        rows[7 + (n - 1) * 2] = o.out_level as f32 / 99.0;
+    }
+    rows
+}
+
+fn publish_ui_state(engine: &Dx7Engine, cap: usize) {
+    // `legacy_alg` is only a routing override while `custom_flags` is active;
+    // a DX7 ALG edit clears the flags and must also retire the legacy label.
+    let legacy = engine
+        .patch
+        .legacy_alg
+        .filter(|_| engine.patch.custom_flags.is_some());
+    fm::publish_ui_rows(&patch_rows(engine, cap), legacy);
+    // Keep the web-side preset-detail entry in sync with the *live*
+    // patch so /patch reflects OLED/web edits, not stale bank values.
+    let idx = control::current_preset_index();
+    rinsynth_esp32_hw::web::set_preset_detail(
+        idx,
+        crate::webapp::preset_to_ui_json(&engine.patch),
+    );
+}
+
 fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
     let mut events = control::event_receiver().expect("event receiver");
     let mut commands = fm::command_receiver().expect("command receiver");
@@ -91,6 +130,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
     let mut governor = Governor::new(12);
     // Boot user ceiling: 12-voice pool, default cap 8 (web/OLED may raise it).
     control::set_user_voice_cap(8);
+    let boot_bank_len = bank.len();
     let mut peak = 0.0f32;
     let mut blocks = 0u32;
     let mut riff_idx = 0usize;
@@ -108,6 +148,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
     info!("fm: applying boot preset '{}'", dx7_name(riff_preset));
     engine.apply_voice(riff_preset);
     engine.set_voice_cap(governor.cap());
+    publish_ui_state(&engine, governor.cap().min(control::user_voice_cap()));
     info!("fm: boot riff start");
 
     loop {
@@ -136,6 +177,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
                         let v = if matches!(dp, Dx7Param::Feedback) { v * 7.0 } else { v };
                         engine.set_param(dp, v);
                     }
+                    publish_ui_state(&engine, governor.cap().min(control::user_voice_cap()));
                 }
             }
         }
@@ -143,6 +185,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
             if let Some(p) = bank.get(prog as usize) {
                 engine.apply_voice(p);
                 control::set_current_preset_index(prog as usize);
+                publish_ui_state(&engine, governor.cap().min(control::user_voice_cap()));
                 info!("fm: preset [{}] '{}' ({})", prog, dx7_name(p), p.category);
             }
         }
@@ -150,7 +193,9 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
         if let Some(new_voices) = fm::take_uploaded_bank() {
             let n = new_voices.len();
             bank.extend(new_voices);
+            fm::set_ui_extra_bank(&bank[boot_bank_len..]);
             crate::webapp::refresh_presets(&bank);
+            publish_ui_state(&engine, governor.cap().min(control::user_voice_cap()));
             info!("fm: syx upload appended {} voices (bank now {})", n, bank.len());
         }
         if let Some(clock_bpm) = control::take_clock_bpm() {
@@ -201,6 +246,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
         let decision = governor.observe(blocks, dt, control::user_voice_cap());
         if governor.cap() != old_cap {
             engine.set_voice_cap(governor.cap());
+            publish_ui_state(&engine, governor.cap());
         }
         match decision {
             Decision::Shed => {
@@ -215,6 +261,11 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
                 info!("cpu-guard: margin ok (worst {}us) -> cap {}", worst_us, governor.cap());
             }
             Decision::Unchanged => {}
+        }
+        if matches!(decision, Decision::Shed) && governor.cap() == old_cap {
+            // A shed at the floor still refreshes the OLED mirror even though
+            // the VOI row's numeric cap did not move.
+            publish_ui_state(&engine, governor.cap());
         }
 
         if tx.write(renderer.bytes(), 1000).is_err() {

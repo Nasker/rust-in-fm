@@ -6,7 +6,7 @@
 //! hardware crate before anything reaches `cmd` here.
 
 use rinsynth_esp32_hw::web::{self, query_param, WebApp};
-use rinsynth_fm::{parse_syx, Dx7Voice, FmParam};
+use rinsynth_fm::{dx7_ratio_index, parse_syx, Dx7Voice, FmParam};
 use rinsynth_fm_esp32::control::{self, push_cmd, FmCommand};
 
 const INDEX_HTML: &str = include_str!("index.html");
@@ -65,26 +65,6 @@ fn dx7_name(v: &Dx7Voice) -> String {
 
 fn json_name(v: &Dx7Voice) -> String {
     dx7_name(v).replace('\\', " ").replace('"', "'")
-}
-
-/// DX7 coarse+fine → the legacy UI's RATIOS-table index (nearest entry).
-/// coarse 0 → 0.5; otherwise coarse × (1 + fine/100).
-fn ratio_index(op: &rinsynth_fm::Dx7Op) -> u8 {
-    let ratio = if op.coarse == 0 {
-        0.5
-    } else {
-        op.coarse as f32 * (1.0 + 0.01 * op.fine as f32)
-    };
-    let mut best = 0u8;
-    let mut best_err = f32::MAX;
-    for (i, r) in rinsynth_fm::engine::RATIOS.iter().enumerate() {
-        let d = (r - ratio).abs();
-        if d < best_err {
-            best_err = d;
-            best = i as u8;
-        }
-    }
-    best
 }
 
 /// App-owned command keys: one `;`-separated segment, already stripped of
@@ -161,7 +141,7 @@ fn syx_upload(bytes: &[u8]) -> (u16, String) {
 /// Web "OP n" reads DX7 internal op 6-n. For legacy-converted voices
 /// (`legacy_alg`/`custom_flags`) `algo` is the original 4-op algorithm
 /// index and `cust` flags it so the page shows the legacy routing name.
-fn preset_to_ui_json(p: &Dx7Voice) -> String {
+pub(crate) fn preset_to_ui_json(p: &Dx7Voice) -> String {
     // ops[5-n] = DX7 OP n (web op numbering).
     let ops: Vec<&rinsynth_fm::Dx7Op> = (0..6).map(|n| &p.ops[5 - n]).collect();
     let mut s = String::with_capacity(320);
@@ -175,7 +155,7 @@ fn preset_to_ui_json(p: &Dx7Voice) -> String {
         s.push_str(&format!(
             "\"r{}\":{},\"l{}\":{:.3},\"a{}\":{:.3},\"d{}\":{:.3},\"s{}\":{:.3},\"e{}\":{:.3},",
             i + 1,
-            ratio_index(o),
+            dx7_ratio_index(o),
             i + 1,
             o.out_level as f32 / 99.0,
             i + 1,

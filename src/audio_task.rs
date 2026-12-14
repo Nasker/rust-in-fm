@@ -144,9 +144,11 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
     for _ in 0..(SAMPLE_RATE / FRAMES as u32) {
         tx.write(renderer.bytes(), 1000).ok();
     }
-    let riff_preset = bank.get(1).unwrap_or(&bank[0]);
+    let boot_idx = if bank.len() > 1 { 1 } else { 0 };
+    let riff_preset = &bank[boot_idx];
     info!("fm: applying boot preset '{}'", dx7_name(riff_preset));
     engine.apply_voice(riff_preset);
+    control::set_current_preset_index(boot_idx);
     engine.set_voice_cap(governor.cap());
     publish_ui_state(&engine, governor.cap().min(control::user_voice_cap()));
     info!("fm: boot riff start");

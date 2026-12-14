@@ -71,11 +71,11 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
     tx.tx_enable().expect("tx_enable");
     info!("fm: I2S TX running @ {} Hz stereo 16-bit", SAMPLE_RATE);
 
-    let mut engine = FmEngine::new(8, SAMPLE_RATE);
+    let mut engine = FmEngine::new(12, SAMPLE_RATE);
     let mut renderer = BlockRenderer::default();
-    let mut governor = Governor::new(8);
-    // Boot user ceiling: 8-voice pool, default cap 6 (web/OLED may raise it).
-    control::set_user_voice_cap(6);
+    let mut governor = Governor::new(12);
+    // Boot user ceiling: 12-voice pool, default cap 8 (web/OLED may raise it).
+    control::set_user_voice_cap(8);
     let mut peak = 0.0f32;
     let mut blocks = 0u32;
     let mut riff_idx = 0usize;

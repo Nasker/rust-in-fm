@@ -56,7 +56,7 @@ impl Row {
     fn minmax(self) -> (f32, f32, f32) {
         match self {
             Row::Algorithm => (0.0, 7.0, 1.0),
-            Row::Voices => (1.0, 8.0, 1.0),
+            Row::Voices => (1.0, 12.0, 1.0),
             Row::ChorusOn | Row::DelayOn => (0.0, 1.0, 1.0),
             Row::Ratio(_) => (0.0, 15.0, 1.0),
             _ => (0.0, 1.0, 0.02),
@@ -92,7 +92,7 @@ fn preset_rows(p: &FmPreset) -> [f32; ROWS.len()] {
         p.algorithm as f32,
         p.feedback,
         p.master_volume,
-        6.0,   // voices — UI default, not a preset field
+        8.0,   // voices — UI default, not a preset field
         0.0,   // chorus — global FX, not a preset field (boots OFF)
         0.0,   // delay — same
         p.ops[0].ratio as f32,

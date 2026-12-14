@@ -277,8 +277,24 @@
       <div class="sec-hdr">MASTER OUTPUT</div>
       <div class="grp">
         <div class="srow"><label>Volume</label><input id="p-vol" type="range" min="0" max="1" step="0.01" value="0.70"><span class="val" id="v-vol">0.70</span></div>
-        <div class="srow"><label>Voices</label><input id="p-pcap" type="range" min="1" max="6" step="1" value="5"><span class="val" id="v-pcap">5</span></div>
+        <div class="srow"><label>Voices</label><input id="p-pcap" type="range" min="1" max="8" step="1" value="6"><span class="val" id="v-pcap">6</span></div>
         <div class="srow"><label>BPM</label><input id="p-bpm" type="range" min="20" max="300" step="1" value="120"><span class="val" id="v-bpm">120</span></div>
+      </div>
+
+      <div class="sec-hdr">EFFECTS</div>
+      <div class="grp">
+        <div class="grp-title"><span>CHORUS</span></div>
+        <div class="wf-row"><button id="b-cho_e">OFF</button></div>
+        <div class="srow"><label>Rate</label><input id="p-cho_r" type="range" min="0.1" max="5" step="0.01" value="0.8"><span class="val" id="v-cho_r">0.80</span></div>
+        <div class="srow"><label>Depth</label><input id="p-cho_d" type="range" min="0" max="10" step="0.1" value="3"><span class="val" id="v-cho_d">3.00</span></div>
+        <div class="srow"><label>Mix</label><input id="p-cho_m" type="range" min="0" max="1" step="0.01" value="0.35"><span class="val" id="v-cho_m">0.35</span></div>
+      </div>
+      <div class="grp">
+        <div class="grp-title"><span>DELAY</span></div>
+        <div class="wf-row"><button id="b-dly_e">OFF</button></div>
+        <div class="srow"><label>Time</label><input id="p-dly_t" type="range" min="0.02" max="1.5" step="0.01" value="0.35"><span class="val" id="v-dly_t">0.35</span></div>
+        <div class="srow"><label>Feedback</label><input id="p-dly_f" type="range" min="0" max="0.85" step="0.01" value="0.35"><span class="val" id="v-dly_f">0.35</span></div>
+        <div class="srow"><label>Mix</label><input id="p-dly_m" type="range" min="0" max="1" step="0.01" value="0.25"><span class="val" id="v-dly_m">0.25</span></div>
       </div>
     </div>
 
@@ -414,7 +430,7 @@
       <span id="octval" style="font:11px monospace;color:var(--gold)">OCTAVE 4 · KEYS Z..M / Q..I</span>
       <button id="octup">OCT +</button>
     </div>
-    <span style="font:10px monospace;color:var(--logo-red-light)">6-VOICE POLY · 4-OP FM · 8 ALGORITHMS · PER-OP ADSR</span>
+    <span style="font:10px monospace;color:var(--logo-red-light)">8-VOICE POLY · 4-OP FM · 8 ALGORITHMS · PER-OP ADSR</span>
   </div>
   <div id="keys"></div>
 </div>
@@ -513,6 +529,7 @@ function bindSlider(id, key) {
 }
 
 ['fb','vol','pcap','bpm',
+ 'cho_r','cho_d','cho_m','dly_t','dly_f','dly_m',
  'r1','l1','a1','d1','s1','e1',
  'r2','l2','a2','d2','s2','e2',
  'r3','l3','a3','d3','s3','e3',
@@ -595,6 +612,20 @@ function bindGroup(id, key) {
 }
 bindGroup('algo', 'algo');
 setGroup('algo', 0);
+
+// Membrane toggle buttons for the global FX (chorus/delay enables).
+function bindToggle(id, key) {
+  const b = document.getElementById(id);
+  if (!b) return;
+  b.addEventListener('click', () => {
+    const on = !b.classList.contains('active');
+    b.classList.toggle('active', on);
+    b.textContent = on ? 'ON' : 'OFF';
+    sendRaw(`k=${key}&v=${on ? 1 : 0}`);
+  });
+}
+bindToggle('b-cho_e', 'cho_e');
+bindToggle('b-dly_e', 'dly_e');
 
 function setGroup(id, v) {
   document.querySelectorAll('#' + id + ' button').forEach(b =>

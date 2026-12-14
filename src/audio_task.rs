@@ -15,7 +15,7 @@ use rinsynth_fm::{FmEngine, FmPreset};
 use rinsynth_fw::audio::{
     governor::{Decision, Governor},
     render::BlockRenderer,
-    BLOCK_US, FRAMES, MAX_VOICES, SAMPLE_RATE,
+    BLOCK_US, FRAMES, SAMPLE_RATE,
 };
 use rinsynth_fw::control;
 use rinsynth_fm_esp32::control as fm;
@@ -71,9 +71,11 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
     tx.tx_enable().expect("tx_enable");
     info!("fm: I2S TX running @ {} Hz stereo 16-bit", SAMPLE_RATE);
 
-    let mut engine = FmEngine::new(MAX_VOICES, SAMPLE_RATE);
+    let mut engine = FmEngine::new(8, SAMPLE_RATE);
     let mut renderer = BlockRenderer::default();
-    let mut governor = Governor::default();
+    let mut governor = Governor::new(8);
+    // Boot user ceiling: 8-voice pool, default cap 6 (web/OLED may raise it).
+    control::set_user_voice_cap(6);
     let mut peak = 0.0f32;
     let mut blocks = 0u32;
     let mut riff_idx = 0usize;
@@ -103,7 +105,14 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
         while let Some(cmd) = commands.pop() {
             match cmd {
                 FmCommand::Nop => {}
-                FmCommand::Param(p, v) => engine.set_param(p, v),
+                FmCommand::Param(p, v) => {
+                    // The governor's ceiling must follow the user's Voices
+                    // control, or it clamps back to the boot default.
+                    if matches!(p, rinsynth_fm::FmParam::VoiceCap) {
+                        control::set_user_voice_cap(v as u8);
+                    }
+                    engine.set_param(p, v);
+                }
             }
         }
         if let Some(prog) = control::take_program_change() {
@@ -184,6 +193,13 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
 
         // Lightweight monitor line (~every 11 s): heap + render headroom.
         if blocks >= mon_next {
+            // Publish the window for the /stats endpoint before resetting.
+            control::set_render_stats(
+                if n_us > 0 { (sum_us / n_us) as u32 } else { 0 },
+                worst_us as u32,
+                lates,
+                governor.cap() as u32,
+            );
             info!(
                 "mon: heap={} avg={}us worst={}us/{}us lates={} voices={} cap={} peak={:.2}",
                 unsafe { esp_idf_sys::esp_get_free_heap_size() },

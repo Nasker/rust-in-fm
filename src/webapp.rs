@@ -51,6 +51,14 @@ fn cmd(seg: &str) -> bool {
         "vol" => push_cmd(FmCommand::Param(FmParam::MasterVolume, v)),
         "pcap" => push_cmd(FmCommand::Param(FmParam::VoiceCap, v)),
         "bpm" => push_cmd(FmCommand::Param(FmParam::Bpm, v)),
+        "cho_e" => push_cmd(FmCommand::Param(FmParam::ChorusOn, v)),
+        "cho_r" => push_cmd(FmCommand::Param(FmParam::ChorusRate, v)),
+        "cho_d" => push_cmd(FmCommand::Param(FmParam::ChorusDepth, v)),
+        "cho_m" => push_cmd(FmCommand::Param(FmParam::ChorusMix, v)),
+        "dly_e" => push_cmd(FmCommand::Param(FmParam::DelayOn, v)),
+        "dly_t" => push_cmd(FmCommand::Param(FmParam::DelayTime, v)),
+        "dly_f" => push_cmd(FmCommand::Param(FmParam::DelayFeedback, v)),
+        "dly_m" => push_cmd(FmCommand::Param(FmParam::DelayMix, v)),
         // Per-op keys: r/l/a/d/s/e + op number (1..4).
         _ if key.len() == 2 => {
             let i = match key.as_bytes()[1] {

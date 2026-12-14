@@ -29,6 +29,8 @@ enum Row {
     Feedback,
     Volume,
     Voices,
+    ChorusOn,
+    DelayOn,
     Ratio(u8),
     Level(u8),
 }
@@ -38,6 +40,8 @@ const ROWS: &[(&str, Row)] = &[
     ("FBK", Row::Feedback),
     ("VOL", Row::Volume),
     ("VOI", Row::Voices),
+    ("CHO", Row::ChorusOn),
+    ("DLY", Row::DelayOn),
     ("R1", Row::Ratio(0)),
     ("L1", Row::Level(0)),
     ("R2", Row::Ratio(1)),
@@ -52,7 +56,8 @@ impl Row {
     fn minmax(self) -> (f32, f32, f32) {
         match self {
             Row::Algorithm => (0.0, 7.0, 1.0),
-            Row::Voices => (1.0, 6.0, 1.0),
+            Row::Voices => (1.0, 8.0, 1.0),
+            Row::ChorusOn | Row::DelayOn => (0.0, 1.0, 1.0),
             Row::Ratio(_) => (0.0, 15.0, 1.0),
             _ => (0.0, 1.0, 0.02),
         }
@@ -63,6 +68,8 @@ impl Row {
             Row::Feedback => FmParam::Feedback,
             Row::Volume => FmParam::MasterVolume,
             Row::Voices => FmParam::VoiceCap,
+            Row::ChorusOn => FmParam::ChorusOn,
+            Row::DelayOn => FmParam::DelayOn,
             Row::Ratio(i) => FmParam::OpRatio(i),
             Row::Level(i) => FmParam::OpLevel(i),
         }
@@ -72,6 +79,9 @@ impl Row {
             Row::Algorithm => ALGORITHM_NAMES[(v as usize).min(7)].to_string(),
             Row::Ratio(_) => format!("{}", RATIOS[(v as usize).min(15)]),
             Row::Voices => format!("{}", v as u8),
+            Row::ChorusOn | Row::DelayOn => {
+                if v >= 0.5 { "ON".to_string() } else { "OFF".to_string() }
+            }
             _ => format!("{:.2}", v),
         }
     }
@@ -82,7 +92,9 @@ fn preset_rows(p: &FmPreset) -> [f32; ROWS.len()] {
         p.algorithm as f32,
         p.feedback,
         p.master_volume,
-        5.0, // voices — UI default, not a preset field
+        6.0,   // voices — UI default, not a preset field
+        0.0,   // chorus — global FX, not a preset field (boots OFF)
+        0.0,   // delay — same
         p.ops[0].ratio as f32,
         p.ops[0].level,
         p.ops[1].ratio as f32,
@@ -143,7 +155,11 @@ impl UiState {
 
     fn load_preset(&mut self, bank: &[FmPreset], idx: usize) {
         self.preset_idx = idx.min(self.bank_len - 1);
+        // FX are global (not preset fields) — keep the displayed toggle state.
+        let fx = [self.rows[4], self.rows[5]];
         self.rows = preset_rows(&bank[self.preset_idx]);
+        self.rows[4] = fx[0];
+        self.rows[5] = fx[1];
         self.op_mute = [None; 4];
         control::set_program_change(self.preset_idx as u8);
     }
@@ -157,12 +173,12 @@ impl UiState {
                 match self.op_mute[i] {
                     Some(saved) => {
                         self.op_mute[i] = None;
-                        let lvl_row = 5 + i * 2; // L1..L4 slots
+                        let lvl_row = 7 + i * 2; // L1..L4 slots
                         self.rows[lvl_row] = saved;
                         push_cmd(FmCommand::Param(FmParam::OpLevel(i as u8), saved));
                     }
                     None => {
-                        let lvl_row = 5 + i * 2;
+                        let lvl_row = 7 + i * 2;
                         self.op_mute[i] = Some(self.rows[lvl_row]);
                         push_cmd(FmCommand::Param(FmParam::OpLevel(i as u8), 0.0));
                     }

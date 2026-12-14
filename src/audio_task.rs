@@ -107,11 +107,16 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, bank: Vec<FmPreset>) {
                 FmCommand::Nop => {}
                 FmCommand::Param(p, v) => {
                     // The governor's ceiling must follow the user's Voices
-                    // control, or it clamps back to the boot default.
+                    // control, or it clamps back to the boot default. The
+                    // engine's cap comes solely from the governor (applied
+                    // via the cap-change check below), so VoiceCap is NOT
+                    // forwarded to the engine — bypassing the governor let
+                    // the engine run at 8 voices while the governor sat at 6.
                     if matches!(p, rinsynth_fm::FmParam::VoiceCap) {
                         control::set_user_voice_cap(v as u8);
+                    } else {
+                        engine.set_param(p, v);
                     }
-                    engine.set_param(p, v);
                 }
             }
         }

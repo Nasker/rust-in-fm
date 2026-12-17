@@ -18,6 +18,8 @@ static WEBAPP: WebApp = WebApp {
     syx_handler: Some(syx_upload),
     sample_handler: None,
     grid_handler: None,
+    preset_handler: None,
+    logo_svg: Some(include_bytes!("logo.svg")),
 };
 
 /// Boot-time registration: page + command table + preset catalog JSON

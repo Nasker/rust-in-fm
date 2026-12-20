@@ -14,6 +14,7 @@ const INDEX_HTML: &str = include_str!("index.html");
 static WEBAPP: WebApp = WebApp {
     ap_ssid: "rinsynth-fm",
     hostname: Some("rinfm"),
+    usb_name: Some("RUST IN FM"),
     index_html: INDEX_HTML,
     handle_cmd: cmd,
     syx_handler: Some(syx_upload),

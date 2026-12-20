@@ -120,6 +120,10 @@ fn publish_ui_state(engine: &Dx7Engine, cap: usize) {
 }
 
 fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
+    // First boot on a fresh chip formats the SPIFFS partition inside the
+    // mount call — ~30 s of bus-suspending erases. Hold silence until it
+    // returns; the timeout means a broken mount can never mute the box.
+    rinsynth_esp32_hw::web::wait_storage_ready(std::time::Duration::from_secs(60));
     let mut events = control::event_receiver().expect("event receiver");
     let mut commands = fm::command_receiver().expect("command receiver");
     tx.tx_enable().expect("tx_enable");

@@ -50,6 +50,8 @@ CONFIG_TINYUSB_MIDI_COUNT=1
 # Pin it to Core 0 alongside the USB host path.
 CONFIG_TINYUSB_TASK_AFFINITY_CPU0=y
 CONFIG_TINYUSB_TASK_AFFINITY=0x0
+# Match USB-Host priority 10 and preempt httpd priority 6 on Core 0.
+CONFIG_TINYUSB_TASK_PRIORITY=10
 
 # (partitions.csv in crate root is picked up automatically by esp-idf-sys)
 

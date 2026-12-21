@@ -15,7 +15,7 @@ use rinsynth_fm::{dx7_param_from_fm, dx7_ratio_index, Dx7Engine, Dx7Param, Dx7Vo
 use rinsynth_fw::audio::{
     governor::{Decision, Governor},
     render::BlockRenderer,
-    BLOCK_US, FRAMES, SAMPLE_RATE,
+    BLOCKS_PER_SEC, BLOCK_US, SAMPLE_RATE,
 };
 use rinsynth_fw::control;
 use rinsynth_fm_esp32::control as fm;
@@ -57,16 +57,16 @@ extern "C" fn audio_task_trampoline(arg: *mut core::ffi::c_void) {
 }
 
 /// Boot announcement: a rising FM-bell arpeggio, then it lets go.
-/// (block, note, on) — 256-frame blocks ≈ 5.8 ms each.
+/// (block, note, on) — 128-frame blocks ≈ 2.9 ms each.
 const RIFF: &[(u32, u8, bool)] = &[
     (0, 72, true),
-    (2, 72, false),
-    (52, 76, true),
-    (54, 76, false),
-    (104, 79, true),
-    (106, 79, false),
-    (156, 84, true),
-    (158, 84, false),
+    (4, 72, false),
+    (104, 76, true),
+    (108, 76, false),
+    (208, 79, true),
+    (212, 79, false),
+    (312, 84, true),
+    (316, 84, false),
 ];
 
 /// 10-byte DX7 name → trimmed display string (non-ASCII → '?').
@@ -138,14 +138,14 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
     let mut peak = 0.0f32;
     let mut blocks = 0u32;
     let mut riff_idx = 0usize;
-    let mut mon_next = 2000u32;
+    let mut mon_next = BLOCKS_PER_SEC * 11;
     let mut worst_us = 0i64;
     let mut sum_us = 0i64;
     let mut n_us = 0i64;
     let mut lates = 0u32;
 
     // 1 s settle, then the bell riff on preset 1 (Crystal Bell).
-    for _ in 0..(SAMPLE_RATE / FRAMES as u32) {
+    for _ in 0..BLOCKS_PER_SEC {
         tx.write(renderer.bytes(), 1000).ok();
     }
     let boot_idx = if bank.len() > 1 { 1 } else { 0 };
@@ -304,7 +304,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
             n_us = 0;
             lates = 0;
             peak = 0.0;
-            mon_next = blocks + 2000;
+            mon_next = blocks + BLOCKS_PER_SEC * 11;
         }
         FreeRtos::delay_ms(0);
     }

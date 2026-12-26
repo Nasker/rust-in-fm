@@ -25,7 +25,9 @@ pub fn command_receiver() -> Option<CommandReceiver> {
 
 /// Enqueue from a non-real-time producer. A full queue rejects the command.
 pub fn push_cmd(cmd: FmCommand) {
-    COMMANDS.push(cmd);
+    if !COMMANDS.push(cmd) {
+        rinsynth_fw::control::note_cmd_drop();
+    }
 }
 
 pub fn dropped_commands() -> usize {
@@ -99,4 +101,120 @@ pub fn ui_extra_bank_snapshot() -> Vec<Dx7Voice> {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// User-bank persistence — uploaded .syx voices and web-stored patches live
+// past reboots in /spiffs/ubank.bin (packed DX7 voices + category index).
+// ---------------------------------------------------------------------------
+
+/// Category table persisted voices can carry — the union of the factory
+/// `FmPreset` categories, the .syx default, and the web "STORE" bucket.
+/// Index 8 = "DX7", 9 = "USER". Order is part of the on-disk format.
+pub const CATEGORIES: [&'static str; 10] = [
+    "Bass", "Bell", "Brass", "Keys", "Lead", "Organ", "Pad", "Pluck", "DX7", "USER",
+];
+pub const CAT_DX7: u8 = 8;
+pub const CAT_USER: u8 = 9;
+
+/// Resolve a category name (case-insensitive) to its persisted index.
+/// Unknown names fall back to "DX7" (what .syx uploads already land in).
+pub fn category_index(name: &str) -> u8 {
+    CATEGORIES
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(name.trim()))
+        .unwrap_or(CAT_DX7 as usize) as u8
+}
+
+/// Little-endian "U7B1" magic.
+pub const UBANK_MAGIC: u32 = u32::from_le_bytes(*b"U7B1");
+pub const UBANK_PATH: &str = "/spiffs/ubank.bin";
+
+/// Serialize the user-bank tail: magic + u16 count + per voice
+/// [128B packed DX7 voice | 1B category index].
+pub fn encode_user_bank(voices: &[Dx7Voice]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + voices.len() * 129);
+    out.extend_from_slice(&UBANK_MAGIC.to_le_bytes());
+    out.extend_from_slice(&(voices.len() as u16).to_le_bytes());
+    for v in voices {
+        out.extend_from_slice(&rinsynth_fm::pack_voice(v));
+        out.push(category_index(v.category));
+    }
+    out
+}
+
+/// Inverse of `encode_user_bank` — None on bad magic/truncation (caller
+/// then simply boots on the factory bank; a corrupt file never wedges).
+pub fn decode_user_bank(d: &[u8]) -> Option<Vec<Dx7Voice>> {
+    if d.len() < 6 || d[..4] != UBANK_MAGIC.to_le_bytes() {
+        return None;
+    }
+    let n = u16::from_le_bytes([d[4], d[5]]) as usize;
+    if d.len() < 6 + n * 129 {
+        return None;
+    }
+    Some(
+        (0..n)
+            .map(|i| {
+                let off = 6 + i * 129;
+                let mut v = rinsynth_fm::unpack_voice(&d[off..off + 128]);
+                v.category = CATEGORIES[(d[off + 128] as usize).min(CATEGORIES.len() - 1)];
+                v
+            })
+            .collect(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Web /patch mirror — the audio task snapshots patch + FX state; the Core-0
+// worker serializes the JSON (dtoa on the render core caused underrun
+// crackle during slider drags). Mailbox holds the latest only, so drags
+// coalesce naturally.
+// ---------------------------------------------------------------------------
+
+/// Snapshot of the engine's global FX units for the /patch mirror.
+#[derive(Clone, Copy, Default)]
+pub struct FxSnapshot {
+    pub dist_on: u8,
+    pub dist_type: u8,
+    pub dist_drive: f32,
+    pub dist_mix: f32,
+    pub chorus_on: u8,
+    pub chorus_rate: f32,
+    pub chorus_depth: f32,
+    pub chorus_mix: f32,
+    pub delay_on: u8,
+    pub delay_time: f32,
+    pub delay_fb: f32,
+    pub delay_mix: f32,
+    pub reverb_on: u8,
+    pub reverb_room: f32,
+    pub reverb_damp: f32,
+    pub reverb_mix: f32,
+}
+
+static UI_SNAPSHOT: Mutex<Option<(usize, Dx7Voice, FxSnapshot)>> = Mutex::new(None);
+
+pub fn queue_ui_snapshot(idx: usize, patch: Dx7Voice, fx: FxSnapshot) {
+    if let Ok(mut g) = UI_SNAPSHOT.lock() {
+        *g = Some((idx, patch, fx));
+    }
+}
+
+pub fn take_ui_snapshot() -> Option<(usize, Dx7Voice, FxSnapshot)> {
+    UI_SNAPSHOT.lock().ok().and_then(|mut g| g.take())
+}
+
+/// Serialized user-bank blob waiting for the Core-0 save worker.
+/// Flash writes suspend XIP — the worker waits for quiet before writing.
+static SAVE_BANK: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+pub fn queue_bank_save(blob: Vec<u8>) {
+    if let Ok(mut g) = SAVE_BANK.lock() {
+        *g = Some(blob);
+    }
+}
+
+pub fn take_bank_save() -> Option<Vec<u8>> {
+    SAVE_BANK.lock().ok().and_then(|mut g| g.take())
 }

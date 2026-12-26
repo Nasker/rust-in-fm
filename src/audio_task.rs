@@ -110,12 +110,14 @@ fn publish_ui_state(engine: &Dx7Engine, cap: usize) {
         .legacy_alg
         .filter(|_| engine.patch.custom_flags.is_some());
     fm::publish_ui_rows(&patch_rows(engine, cap), legacy);
-    // Keep the web-side preset-detail entry in sync with the *live*
-    // patch so /patch reflects OLED/web edits, not stale bank values.
-    let idx = control::current_preset_index();
-    rinsynth_esp32_hw::web::set_preset_detail(
-        idx,
-        crate::webapp::preset_to_ui_json(&engine.patch),
+    // Keep the web-side preset-detail entry in sync with the *live* patch.
+    // Only a snapshot is queued here — the ~1.5 KB JSON serialization
+    // (dtoa) runs on the Core-0 worker; doing it inline on the render core
+    // once per cmd was the slider-drag crackle.
+    fm::queue_ui_snapshot(
+        control::current_preset_index(),
+        engine.patch.clone(),
+        crate::webapp::fx_snapshot(engine),
     );
 }
 
@@ -124,6 +126,31 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
     // mount call — ~30 s of bus-suspending erases. Hold silence until it
     // returns; the timeout means a broken mount can never mute the box.
     rinsynth_esp32_hw::web::wait_storage_ready(std::time::Duration::from_secs(60));
+    // Persisted user bank: uploaded .syx voices and web-stored patches
+    // live in /spiffs/ubank.bin and survive reboots. Factory voices are
+    // compiled in — the file only carries the bank's "extra" tail.
+    let factory_len = bank.len();
+    match std::fs::read(fm::UBANK_PATH) {
+        Ok(d) => match fm::decode_user_bank(&d) {
+            Some(voices) => {
+                info!("fm: restored {} persisted voice(s) from ubank", voices.len());
+                bank.extend(voices);
+            }
+            None => log::warn!("fm: {} exists but won't decode — factory bank only", fm::UBANK_PATH),
+        },
+        Err(_) => info!("fm: no persisted user bank"),
+    }
+    fm::set_ui_extra_bank(&bank[factory_len..]);
+    // Core-0 writer for the user bank — flash writes suspend XIP, so a
+    // dedicated task paces them behind quiet audio (same contract as the
+    // drum firmware's save worker). The worker also serializes the /patch
+    // mirror (by-value voice snapshot + nested format! chains) — it needs
+    // real stack, same 12 KB the drum worker gets.
+    std::thread::Builder::new()
+        .name("fm-save".into())
+        .stack_size(12 * 1024)
+        .spawn(save_worker)
+        .expect("fm save worker");
     let mut events = control::event_receiver().expect("event receiver");
     let mut commands = fm::command_receiver().expect("command receiver");
     tx.tx_enable().expect("tx_enable");
@@ -134,7 +161,6 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
     let mut governor = Governor::new(12);
     // Boot user ceiling: 12-voice pool, default cap 8 (web/OLED may raise it).
     control::set_user_voice_cap(8);
-    let boot_bank_len = bank.len();
     let mut peak = 0.0f32;
     let mut blocks = 0u32;
     let mut riff_idx = 0usize;
@@ -158,6 +184,8 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
     info!("fm: boot riff start");
 
     loop {
+        // Loop-stage markers for the liveness watchdog's stall report.
+        control::set_loop_stage(1);
         while let Some(ev) = events.pop() {
             if matches!(ev.kind, rinsynth_model::event::SynthEventKind::NoteOn) {
                 status::notify(status::Event::MidiActivity);
@@ -195,14 +223,16 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
                 info!("fm: preset [{}] '{}' ({})", prog, dx7_name(p), p.category);
             }
         }
-        // .syx bulk-dump upload: append voices, rebuild the web catalog.
+        // .syx bulk-dump upload: append voices, rebuild the web catalog,
+        // persist the whole extra bank (persisted + appended) to SPIFFS.
         if let Some(new_voices) = fm::take_uploaded_bank() {
             let n = new_voices.len();
             bank.extend(new_voices);
-            fm::set_ui_extra_bank(&bank[boot_bank_len..]);
+            fm::set_ui_extra_bank(&bank[factory_len..]);
             crate::webapp::refresh_presets(&bank);
+            fm::queue_bank_save(fm::encode_user_bank(&bank[factory_len..]));
             publish_ui_state(&engine, governor.cap().min(control::user_voice_cap()));
-            info!("fm: syx upload appended {} voices (bank now {})", n, bank.len());
+            info!("fm: syx upload appended {} voices (bank now {}), persisting user bank", n, bank.len());
         }
         if let Some(clock_bpm) = control::take_clock_bpm() {
             engine.set_bpm(clock_bpm);
@@ -229,6 +259,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
         }
 
         // OTA modal silence: flash erase stalls XIP on both cores.
+        control::set_loop_stage(5);
         let dt = if rinsynth_esp32_hw::ota::is_active() {
             renderer.pcm.fill(0);
             0
@@ -274,10 +305,14 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
             publish_ui_state(&engine, governor.cap());
         }
 
+        control::set_loop_stage(6);
         if tx.write(renderer.bytes(), 1000).is_err() {
+            control::note_tx_err();
             status::notify(status::Event::Overload);
         }
         blocks = blocks.wrapping_add(1);
+        // Heartbeat for /stats `blk` and the shared liveness watchdog.
+        control::set_render_blocks(blocks);
 
         // Lightweight monitor line (~every 11 s): heap + render headroom.
         if blocks >= mon_next {
@@ -306,6 +341,58 @@ fn run(mut tx: I2sDriver<'static, I2sTx>, mut bank: Vec<Dx7Voice>) {
             peak = 0.0;
             mon_next = blocks + BLOCKS_PER_SEC * 11;
         }
+        control::set_loop_stage(0);
         FreeRtos::delay_ms(0);
+    }
+}
+
+/// Core-0 bank writer: flash writes suspend the XIP/PSRAM bus, so the
+/// user bank is written only when audio is quiet (no voices, no events
+/// for ~1.5 s) — same contract as the drum firmware's save worker.
+/// A 45 s cap guarantees persistence even during continuous play.
+fn save_worker() {
+    loop {
+        // Cheap job first: serialize the latest /patch mirror JSON. The
+        // mailbox coalesces drags to the newest snapshot, so at most one
+        // build per worker tick (100 ms) regardless of command rate.
+        if let Some((idx, patch, fx)) = fm::take_ui_snapshot() {
+            rinsynth_esp32_hw::web::set_preset_detail(
+                idx,
+                crate::webapp::preset_to_ui_json(&patch, Some(&fx)),
+            );
+            continue;
+        }
+        let Some(blob) = fm::take_bank_save() else {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        };
+        let mut quiet_ms = 0u32;
+        let mut waited_ms = 0u32;
+        let mut last_ev = control::event_count();
+        while waited_ms < 45000
+            && (quiet_ms < 1500
+                || control::active_voices() > 0
+                || rinsynth_esp32_hw::ota::is_active())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            waited_ms += 100;
+            let ev = control::event_count();
+            if ev == last_ev && control::active_voices() == 0 {
+                quiet_ms += 100;
+            } else {
+                quiet_ms = 0;
+            }
+            last_ev = ev;
+        }
+        let tmp = format!("{}.tmp", fm::UBANK_PATH);
+        if let Err(e) = std::fs::write(&tmp, &blob) {
+            log::error!("fm: ubank write failed: {}", e);
+            continue;
+        }
+        if let Err(e) = std::fs::rename(&tmp, fm::UBANK_PATH) {
+            log::error!("fm: ubank rename failed: {}", e);
+            continue;
+        }
+        info!("fm: user bank persisted ({} bytes)", blob.len());
     }
 }

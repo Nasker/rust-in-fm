@@ -13,7 +13,8 @@ mod webapp;
 
 fn main() -> anyhow::Result<()> {
     esp_idf_sys::link_patches();
-    esp_idf_svc::log::EspLogger::initialize_default();
+    // Tee logger: UART as before + a 64-line ring served at GET /log.
+    web::init_log();
     info!("rinsynth-fm-esp32 {} — DX7 6-op FM render", env!("CARGO_PKG_VERSION"));
 
     let bank = rinsynth_fm::factory_bank_dx7();
